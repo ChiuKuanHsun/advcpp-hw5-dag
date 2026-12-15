@@ -1,0 +1,16 @@
+# 只收原始碼
+*
+!*/
+!*.cpp
+!*.inc
+!*.py
+!*.sh
+!sample.in
+!README.md
+!.gitignore
+build/
+bench_tmp/
+tests/
+report/
+.claude/
+__pycache__/

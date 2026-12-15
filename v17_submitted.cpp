@@ -1,0 +1,838 @@
+// Standalone student starter: edit solve() near the end and submit this file.
+// Student starter: the sequential scheduler is correct but may exceed the time limit.
+#ifndef DAG_REFERENCE_COMMON_HPP
+#define DAG_REFERENCE_COMMON_HPP
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cinttypes>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace dag {
+
+constexpr std::uint64_t GOLDEN = 0x9E3779B97F4A7C15ULL;
+
+inline std::uint64_t mix(std::uint64_t x) {
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+class Input {
+    char buffer[1 << 20];
+    std::size_t position = 0, size = 0;
+
+    int get() {
+        if (position == size) {
+            size = std::fread(buffer, 1, sizeof buffer, stdin);
+            position = 0;
+            if (size == 0)
+                return EOF;
+        }
+        return static_cast<unsigned char>(buffer[position++]);
+    }
+
+  public:
+    template <class Unsigned>
+    bool read(Unsigned &value) {
+        static_assert(std::numeric_limits<Unsigned>::is_integer &&
+                      !std::numeric_limits<Unsigned>::is_signed);
+        int c;
+        do {
+            c = get();
+        } while (c != EOF && c <= ' ');
+        if (c < '0' || c > '9')
+            return false;
+        value = 0;
+        do {
+            unsigned digit = c - '0';
+            if (value > (std::numeric_limits<Unsigned>::max() - digit) / 10)
+                return false;
+            value = value * 10 + digit;
+            c = get();
+        } while (c >= '0' && c <= '9');
+        return c == EOF ? !std::ferror(stdin) : c <= ' ';
+    }
+};
+
+struct Graph {
+    std::uint32_t n;
+    std::vector<std::uint64_t> seed;
+    std::vector<std::uint32_t> cost, out_off, out_to, in_off, in_from;
+};
+
+inline Graph read_graph() {
+    static Input input;
+    std::uint32_t n, m;
+    if (!input.read(n) || !input.read(m) || n == 0 || n > 200000 || m > 2000000)
+        throw std::runtime_error("Invalid graph header");
+    Graph g{n, std::vector<std::uint64_t>(n), std::vector<std::uint32_t>(n),
+            std::vector<std::uint32_t>(n + 1), std::vector<std::uint32_t>(m),
+            std::vector<std::uint32_t>(n + 1), std::vector<std::uint32_t>(m)};
+    for (std::uint32_t v = 0; v < n; ++v)
+        if (!input.read(g.seed[v]) || !input.read(g.cost[v]) || g.cost[v] > 100000000)
+            throw std::runtime_error("Invalid vertex seed or cost");
+
+    struct Edge {
+        std::uint32_t from, to;
+    };
+    std::vector<Edge> edges(m);
+    for (auto &edge : edges) {
+        if (!input.read(edge.from) || !input.read(edge.to) ||
+            edge.from == 0 || edge.from >= edge.to || edge.to > n)
+            throw std::runtime_error("Invalid graph edge");
+        --edge.from;
+        --edge.to;
+        ++g.out_off[edge.from + 1];
+        ++g.in_off[edge.to + 1];
+    }
+    for (std::uint32_t v = 1; v <= n; ++v) {
+        g.out_off[v] += g.out_off[v - 1];
+        g.in_off[v] += g.in_off[v - 1];
+    }
+    auto out_cursor = g.out_off;
+    auto in_cursor = g.in_off;
+    for (const auto &edge : edges) {
+        g.out_to[out_cursor[edge.from]++] = edge.to;
+        g.in_from[in_cursor[edge.to]++] = edge.from;
+    }
+    return g;
+}
+
+struct State {
+    std::vector<std::uint32_t> level;
+    std::vector<std::uint64_t> hash;
+
+    explicit State(std::uint32_t n) : level(n), hash(n) {}
+};
+
+inline void evaluate_vertex(const Graph &g, State &state, std::uint32_t v) {
+    std::uint32_t level = 0;
+    std::uint64_t x = g.seed[v] ^ ((std::uint64_t(v) + 1) * GOLDEN);
+    for (auto e = g.out_off[v]; e < g.out_off[v + 1]; ++e) {
+        auto successor = g.out_to[e];
+        level = std::max(level, state.level[successor] + 1);
+        x ^= state.hash[successor];
+    }
+    for (std::uint32_t round = 0; round < g.cost[v]; ++round)
+        x = mix(x + GOLDEN + round);
+    state.level[v] = level;
+    state.hash[v] = x;
+}
+
+inline int run_reference(void (*solve)(const Graph &, State &)) {
+    try {
+        auto graph = read_graph();
+        State state(graph.n);
+        solve(graph, state);
+        std::uint32_t longest = 0;
+        std::uint64_t checksum = 0;
+        for (std::uint32_t v = 0; v < graph.n; ++v) {
+            longest = std::max(longest, state.level[v]);
+            checksum += mix(state.hash[v] + std::uint64_t(v) + 1);
+        }
+        std::printf("%" PRIu32 " %" PRIu64 "\n", longest, checksum);
+        return 0;
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+}
+
+} // namespace dag
+#endif
+#include <omp.h>
+
+using namespace dag;
+#include <sched.h>
+#include <cstring>
+#include <immintrin.h>
+
+// ---------- Parallel scheduler ----------
+// * pending[v] = out-degree; the thread whose fetch_sub brings it to 0 owns v (acq_rel gives
+//   visibility of all successor level/hash writes).
+// * Ready heavy vertices go to a global max-heap keyed by tail[v] (longest cost path from v
+//   through its predecessors) so the critical path starts first.
+// * Each worker runs several independent mix chains at once: up to 4 scalar lanes (lowest latency,
+//   used for the highest-priority vertices) plus up to 4*VMAX lanes packed into AVX2 vectors
+//   (64-bit multiply emulated with 32-bit vpmuludq; ~2.5x the scalar throughput on the judge).
+// * If the critical path dominates (little parallel slack) only scalar lanes are used and one
+//   worker per physical core runs, so the critical chain is never slowed by co-scheduled work.
+// * Light vertices (cost < LIGHT) are evaluated inline by the thread that unlocked them when it
+//   has no running lanes; otherwise they are placed into free lanes or published.
+#ifndef SCALAR_LANES
+#define SCALAR_LANES 4
+#endif
+#ifndef RECHECK
+#define RECHECK 32768 // max lockstep rounds between preemption checks while work is waiting
+#endif
+#ifndef PREEMPT_MARGIN
+#define PREEMPT_MARGIN 65536 // remaining-tail advantage (rounds) required to preempt a running lane
+#endif
+#ifndef VMAX
+#define VMAX 2
+#endif
+#ifndef NOAVX_LANES
+#define NOAVX_LANES 6
+#endif
+#ifndef LIGHT
+#define LIGHT 256
+#endif
+#ifndef CHUNK
+#define CHUNK 4096
+#endif
+
+static unsigned parse_env_threads() {
+    if (const char *s = std::getenv("DAG_THREADS")) {
+        int t = std::atoi(s);
+        if (t > 0) return t;
+    }
+    return 0;
+}
+
+// logical: usable CPUs (affinity, cgroup quota). physical: one per physical core.
+static void cpu_counts(unsigned &logical, unsigned &physical) {
+    unsigned c = 0;
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof set, &set) == 0) c = CPU_COUNT(&set);
+    if (c == 0) c = std::thread::hardware_concurrency();
+    if (c == 0) c = 12;
+    if (FILE *f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
+        char q[32] = {0};
+        unsigned long long period = 0;
+        if (std::fscanf(f, "%31s %llu", q, &period) == 2 && q[0] != 'm' && period > 0) {
+            unsigned long long quota = std::strtoull(q, nullptr, 10);
+            unsigned lim = (unsigned)((quota + period - 1) / period);
+            if (lim > 0 && lim < c) c = lim;
+        }
+        std::fclose(f);
+    }
+    logical = physical = c;
+    if (FILE *f = std::fopen("/proc/cpuinfo", "r")) {
+        char line[512];
+        unsigned siblings = 0, cores = 0;
+        while (std::fgets(line, sizeof line, f) && !(siblings && cores)) {
+            if (!std::strncmp(line, "siblings", 8)) siblings = std::strtoul(std::strchr(line, ':') + 1, nullptr, 10);
+            else if (!std::strncmp(line, "cpu cores", 9)) cores = std::strtoul(std::strchr(line, ':') + 1, nullptr, 10);
+        }
+        std::fclose(f);
+        if (cores > 0 && siblings > cores) physical = std::max(1u, c * cores / siblings);
+    }
+}
+
+struct Lane {
+    std::uint64_t x;
+    std::uint32_t v, level, round, cost;
+};
+
+// ---- scalar kernel: N chains interleaved ----
+template <int N>
+static inline void run_scalar(Lane *L, std::uint32_t steps) {
+    std::uint64_t x[N], b[N];
+    for (int i = 0; i < N; ++i) { x[i] = L[i].x; b[i] = GOLDEN + L[i].round; }
+    for (std::uint32_t r = 0; r < steps; ++r) {
+#pragma GCC unroll 8
+        for (int i = 0; i < N; ++i) x[i] = mix(x[i] + b[i] + r);
+    }
+    for (int i = 0; i < N; ++i) { L[i].x = x[i]; L[i].round += steps; }
+}
+
+static void run_scalar_k(Lane *L, int k, std::uint32_t steps) {
+    switch (k) {
+    case 1: run_scalar<1>(L, steps); break;
+    case 2: run_scalar<2>(L, steps); break;
+    case 3: run_scalar<3>(L, steps); break;
+    case 4: run_scalar<4>(L, steps); break;
+    case 5: run_scalar<5>(L, steps); break;
+    case 6: run_scalar<6>(L, steps); break;
+    }
+}
+
+// ---- AVX2 kernel: S scalar chains (lanes 0..S-1) + V vectors of 4 chains (lanes base..base+4V-1) ----
+__attribute__((target("avx2"))) static inline __m256i mul64c(__m256i x, __m256i lo, __m256i hi) {
+    __m256i p0 = _mm256_mul_epu32(x, lo);
+    __m256i p1 = _mm256_mul_epu32(x, hi);
+    __m256i p2 = _mm256_mul_epu32(_mm256_srli_epi64(x, 32), lo);
+    return _mm256_add_epi64(p0, _mm256_slli_epi64(_mm256_add_epi64(p1, p2), 32));
+}
+__attribute__((target("avx2"))) static inline __m256i vmix(__m256i x) {
+    const __m256i c1lo = _mm256_set1_epi64x(0x1CE4E5B9ULL), c1hi = _mm256_set1_epi64x(0xBF58476DULL);
+    const __m256i c2lo = _mm256_set1_epi64x(0x133111EBULL), c2hi = _mm256_set1_epi64x(0x94D049BBULL);
+    x = _mm256_xor_si256(x, _mm256_srli_epi64(x, 30));
+    x = mul64c(x, c1lo, c1hi);
+    x = _mm256_xor_si256(x, _mm256_srli_epi64(x, 27));
+    x = mul64c(x, c2lo, c2hi);
+    return _mm256_xor_si256(x, _mm256_srli_epi64(x, 31));
+}
+template <int S, int V>
+__attribute__((target("avx2"))) static void run_mixed(Lane *L, Lane *VL, std::uint32_t steps) {
+    std::uint64_t x[S > 0 ? S : 1], b[S > 0 ? S : 1];
+    __m256i vx[V], vb[V];
+    for (int i = 0; i < S; ++i) { x[i] = L[i].x; b[i] = GOLDEN + L[i].round; }
+    for (int j = 0; j < V; ++j) {
+        const Lane *q = VL + 4 * j;
+        vx[j] = _mm256_set_epi64x(q[3].x, q[2].x, q[1].x, q[0].x);
+        vb[j] = _mm256_set_epi64x(GOLDEN + q[3].round, GOLDEN + q[2].round, GOLDEN + q[1].round, GOLDEN + q[0].round);
+    }
+    const __m256i one = _mm256_set1_epi64x(1);
+    for (std::uint32_t r = 0; r < steps; ++r) {
+#pragma GCC unroll 4
+        for (int j = 0; j < V; ++j) { vx[j] = vmix(_mm256_add_epi64(vx[j], vb[j])); vb[j] = _mm256_add_epi64(vb[j], one); }
+#pragma GCC unroll 4
+        for (int i = 0; i < S; ++i) x[i] = mix(x[i] + b[i] + r);
+    }
+    for (int i = 0; i < S; ++i) { L[i].x = x[i]; L[i].round += steps; }
+    alignas(32) std::uint64_t t[4];
+    for (int j = 0; j < V; ++j) {
+        _mm256_store_si256(reinterpret_cast<__m256i *>(t), vx[j]);
+        Lane *q = VL + 4 * j;
+        for (int k = 0; k < 4; ++k) { q[k].x = t[k]; q[k].round += steps; }
+    }
+}
+
+static void run_mixed_sv(Lane *L, int s, Lane *VL, int v, std::uint32_t steps) {
+#define MX(S_, V_) case (S_) * 8 + (V_): run_mixed<S_, V_>(L, VL, steps); break;
+    switch (s * 8 + v) {
+        MX(0, 1) MX(1, 1) MX(2, 1) MX(3, 1) MX(4, 1)
+        MX(0, 2) MX(1, 2) MX(2, 2) MX(3, 2) MX(4, 2)
+#if VMAX > 2
+        MX(0, 3) MX(1, 3) MX(2, 3) MX(3, 3) MX(4, 3)
+        MX(0, 4) MX(1, 4) MX(2, 4) MX(3, 4) MX(4, 4)
+#endif
+    }
+#undef MX
+}
+
+// ---- AVX-512 kernel: S scalar chains + V zmm vectors of 8 chains (native 64-bit vpmullq) ----
+__attribute__((target("avx512f,avx512dq"))) static inline __m512i vmix8(__m512i x) {
+    x = _mm512_xor_si512(x, _mm512_srli_epi64(x, 30));
+    x = _mm512_mullo_epi64(x, _mm512_set1_epi64(0xBF58476D1CE4E5B9ULL));
+    x = _mm512_xor_si512(x, _mm512_srli_epi64(x, 27));
+    x = _mm512_mullo_epi64(x, _mm512_set1_epi64(0x94D049BB133111EBULL));
+    return _mm512_xor_si512(x, _mm512_srli_epi64(x, 31));
+}
+template <int S, int V>
+__attribute__((target("avx512f,avx512dq"))) static void run_mixed8(Lane *L, Lane *VL, std::uint32_t steps) {
+    std::uint64_t x[S > 0 ? S : 1], b[S > 0 ? S : 1];
+    __m512i vx[V], vb[V];
+    alignas(64) std::uint64_t tx[8], tb[8];
+    for (int i = 0; i < S; ++i) { x[i] = L[i].x; b[i] = GOLDEN + L[i].round; }
+    for (int j = 0; j < V; ++j) {
+        const Lane *q = VL + 8 * j;
+        for (int k = 0; k < 8; ++k) { tx[k] = q[k].x; tb[k] = GOLDEN + q[k].round; }
+        vx[j] = _mm512_load_si512(tx);
+        vb[j] = _mm512_load_si512(tb);
+    }
+    const __m512i one = _mm512_set1_epi64(1);
+    for (std::uint32_t r = 0; r < steps; ++r) {
+#pragma GCC unroll 4
+        for (int j = 0; j < V; ++j) { vx[j] = vmix8(_mm512_add_epi64(vx[j], vb[j])); vb[j] = _mm512_add_epi64(vb[j], one); }
+#pragma GCC unroll 4
+        for (int i = 0; i < S; ++i) x[i] = mix(x[i] + b[i] + r);
+    }
+    for (int i = 0; i < S; ++i) { L[i].x = x[i]; L[i].round += steps; }
+    for (int j = 0; j < V; ++j) {
+        _mm512_store_si512(tx, vx[j]);
+        Lane *q = VL + 8 * j;
+        for (int k = 0; k < 8; ++k) { q[k].x = tx[k]; q[k].round += steps; }
+    }
+}
+static void run_mixed8_sv(Lane *L, int s, Lane *VL, int v, std::uint32_t steps) {
+#define MX(S_, V_) case (S_) * 8 + (V_): run_mixed8<S_, V_>(L, VL, steps); break;
+    switch (s * 8 + v) {
+        MX(0, 1) MX(1, 1) MX(2, 1) MX(3, 1) MX(4, 1)
+        MX(0, 2) MX(1, 2) MX(2, 2) MX(3, 2) MX(4, 2)
+        MX(0, 3) MX(1, 3) MX(2, 3) MX(3, 3) MX(4, 3)
+        MX(0, 4) MX(1, 4) MX(2, 4) MX(3, 4) MX(4, 4)
+    }
+#undef MX
+}
+
+// ---- AVX-512VL kernel: S scalar chains + V ymm vectors of 4 chains (native 64-bit vpmullq on ymm) ----
+// On the judge (Zen 4) ymm vpmullq gives the same throughput as zmm with a much shorter lockstep step.
+__attribute__((target("avx512f,avx512dq,avx512vl"))) static inline __m256i vmixq(__m256i x) {
+    x = _mm256_xor_si256(x, _mm256_srli_epi64(x, 30));
+    x = _mm256_mullo_epi64(x, _mm256_set1_epi64x(0xBF58476D1CE4E5B9ULL));
+    x = _mm256_xor_si256(x, _mm256_srli_epi64(x, 27));
+    x = _mm256_mullo_epi64(x, _mm256_set1_epi64x(0x94D049BB133111EBULL));
+    return _mm256_xor_si256(x, _mm256_srli_epi64(x, 31));
+}
+template <int S, int V, int K = 1>
+__attribute__((target("avx512f,avx512dq,avx512vl"))) static void run_mixedq(Lane *L, Lane *VL, std::uint32_t steps) {
+    std::uint64_t x[S > 0 ? S : 1], b[S > 0 ? S : 1];
+    __m256i vx[V], vb[V];
+    alignas(32) std::uint64_t tx[4], tb[4];
+    for (int i = 0; i < S; ++i) { x[i] = L[i].x; b[i] = GOLDEN + L[i].round; }
+    for (int j = 0; j < V; ++j) {
+        const Lane *q = VL + 4 * j;
+        for (int k = 0; k < 4; ++k) { tx[k] = q[k].x; tb[k] = GOLDEN + q[k].round; }
+        vx[j] = _mm256_load_si256((const __m256i *)tx);
+        vb[j] = _mm256_load_si256((const __m256i *)tb);
+    }
+    const __m256i one = _mm256_set1_epi64x(1);
+    for (std::uint32_t r = 0; r < steps; ++r) {
+#pragma GCC unroll 8
+        for (int j = 0; j < V; ++j) { vx[j] = vmixq(_mm256_add_epi64(vx[j], vb[j])); vb[j] = _mm256_add_epi64(vb[j], one); }
+#pragma GCC unroll 4
+        for (int k = 0; k < K; ++k) {
+#pragma GCC unroll 4
+            for (int i = 0; i < S; ++i) x[i] = mix(x[i] + b[i] + (r * K + k));
+        }
+    }
+    for (int i = 0; i < S; ++i) { L[i].x = x[i]; L[i].round += steps * K; }
+    for (int j = 0; j < V; ++j) {
+        _mm256_store_si256((__m256i *)tx, vx[j]);
+        Lane *q = VL + 4 * j;
+        for (int k = 0; k < 4; ++k) { q[k].x = tx[k]; q[k].round += steps; }
+    }
+}
+static void run_mixedq_sv(Lane *L, int s, Lane *VL, int v, std::uint32_t steps) {
+#define MX(S_, V_) case (S_) * 8 + (V_): run_mixedq<S_, V_>(L, VL, steps); break;
+    switch (s * 8 + v) {
+        MX(0, 1) MX(1, 1) MX(2, 1) MX(3, 1) MX(4, 1)
+        MX(0, 2) MX(1, 2) MX(2, 2) MX(3, 2) MX(4, 2)
+        MX(0, 3) MX(1, 3) MX(2, 3) MX(3, 3) MX(4, 3)
+        MX(0, 4) MX(1, 4) MX(2, 4) MX(3, 4) MX(4, 4)
+        MX(0, 5) MX(1, 5) MX(2, 5) MX(3, 5) MX(4, 5)
+        MX(0, 6) MX(1, 6) MX(2, 6) MX(3, 6) MX(4, 6)
+    }
+#undef MX
+}
+
+// critical mode: one scalar chain doing 2 rounds per iteration next to v ymm vectors doing 1
+static void run_crit(Lane *L0, Lane *VL, int v, std::uint32_t steps) {
+    switch (v) {
+    case 1: run_mixedq<1, 1, 2>(L0, VL, steps); break;
+    case 2: run_mixedq<1, 2, 2>(L0, VL, steps); break;
+    case 3: run_mixedq<1, 3, 2>(L0, VL, steps); break;
+    case 4: run_mixedq<1, 4, 2>(L0, VL, steps); break;
+    case 5: run_mixedq<1, 5, 2>(L0, VL, steps); break;
+    }
+}
+#ifndef CRIT_RATIO
+#define CRIT_RATIO 0.7
+#endif
+#ifndef CRIT_PCT
+#define CRIT_PCT 95
+#endif
+
+static int g_force_threads = 0, g_force_mode = 0; // probe hooks (0 = automatic)
+
+void solve(const Graph &g, State &state) {
+    const std::uint32_t n = g.n;
+    std::vector<std::uint64_t> tail(n);
+    for (std::uint32_t v = 0; v < n; ++v) {
+        std::uint64_t b = 0;
+        for (auto e = g.in_off[v]; e < g.in_off[v + 1]; ++e) b = std::max(b, tail[g.in_from[e]]);
+        tail[v] = b + g.cost[v] + 64;
+    }
+    unsigned logical, physical;
+    cpu_counts(logical, physical);
+    std::uint64_t total = 0, cp = 0;
+    for (std::uint32_t v = 0; v < n; ++v) { total += g.cost[v]; cp = std::max(cp, tail[v]); }
+    const bool avx2 = __builtin_cpu_supports("avx2");
+    const bool avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq");
+    const bool avx512vl = avx512 && __builtin_cpu_supports("avx512vl");
+    // Pick the lane configuration with the smallest estimated makespan
+    //   est = max(total * aggregate_ns_per_round, cp * ns_per_step_of_one_chain)
+    // using per-configuration costs measured on the judge (Ryzen 9 7900, 6 cores / 12 threads).
+    // All lanes of a worker advance in lockstep, so a chain's step time is that of the whole kernel.
+    // isa: 0 scalar, 1 AVX2 (4 chains / ymm), 2 AVX-512 (8 chains / zmm), 3 AVX-512VL (4 chains / ymm); threads_kind: 0 logical, 1 physical
+    struct Config { int isa, threads_kind, s, v; double agg, step; int dyn, lw; };
+    static const Config configs[] = {
+        {3, 0, 2, 4, 0.0230, 2.70, 0, 1}, // 12 thr: 1 latency worker (1 scalar chain) + 11 x (2 scalar + 4 ymm)
+        {3, 0, 2, 4, 0.0220, 4.75}, // 12 thr, 2 scalar + 4 ymm (vpmullq)
+        {3, 0, 0, 4, 0.0243, 4.66}, // 12 thr, 4 ymm
+        {3, 0, 0, 2, 0.0366, 3.51}, // 12 thr, 2 ymm
+        {3, 1, 2, 4, 0.0309, 3.33}, //  6 thr, 2 scalar + 4 ymm
+        {3, 1, 0, 2, 0.0564, 2.70}, //  6 thr, 2 ymm
+        {2, 0, 2, 3, 0.0223, 6.94}, // 12 thr, 2 scalar + 3 zmm
+        {2, 0, 0, 2, 0.0270, 5.19}, // 12 thr, 2 zmm
+        {2, 1, 2, 2, 0.0335, 3.62}, //  6 thr, 2 scalar + 2 zmm
+        {2, 1, 0, 2, 0.0375, 3.60}, //  6 thr, 2 zmm
+        {2, 1, 0, 1, 0.0563, 2.70}, //  6 thr, 1 zmm
+        {1, 0, 4, 2, 0.0465, 6.70}, // 12 thr, 4 scalar + 2 ymm
+        {1, 1, 4, 2, 0.0684, 4.92}, //  6 thr, 4 scalar + 2 ymm
+        {0, 1, 4, 0, 0.1356, 3.26}, //  6 thr, 4 scalar
+        {0, 1, 2, 0, 0.2088, 2.51}, //  6 thr, 2 scalar
+        {0, 1, 1, 0, 0.4105, 2.46}, //  6 thr, 1 scalar
+    };
+    constexpr int NCFG = sizeof configs / sizeof configs[0];
+    auto usable = [&](const Config &c) { return c.isa == 0 || (c.isa == 1 && avx2) || (c.isa == 2 && avx512) || (c.isa == 3 && avx512vl); };
+    int best = -1;
+    double best_est = 0;
+    for (int i = 0; i < NCFG; ++i) {
+        const Config &c = configs[i];
+        if (!usable(c)) continue;
+        double est = std::max((double)total * c.agg, (double)cp * c.step);
+        if (best < 0 || est < best_est * 0.98) { best = i; best_est = est; }
+    }
+    if (const char *m = std::getenv("DAG_MODE")) if (int f = std::atoi(m); f >= 1 && f <= NCFG && usable(configs[f - 1])) best = f - 1;
+    if (g_force_mode >= 1 && g_force_mode <= NCFG && usable(configs[g_force_mode - 1])) best = g_force_mode - 1;
+    const Config &cfg = configs[best];
+    unsigned T = cfg.threads_kind ? physical : logical;
+    if (unsigned e = parse_env_threads()) T = e;
+    if (g_force_threads) T = g_force_threads;
+    const int width = cfg.isa == 2 ? 8 : 4;
+    const int scap = cfg.s;
+    const int vcap = width * cfg.v;
+    const int cap = scap + vcap;
+
+    std::vector<std::atomic<std::uint32_t>> pending(n);
+    using Item = std::pair<std::uint64_t, std::uint32_t>;
+    std::vector<Item> heap;
+    for (std::uint32_t v = 0; v < n; ++v) {
+        std::uint32_t d = g.out_off[v + 1] - g.out_off[v];
+        pending[v].store(d, std::memory_order_relaxed);
+        if (d == 0) heap.push_back({tail[v], v});
+    }
+    std::make_heap(heap.begin(), heap.end());
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<std::size_t> heap_size{heap.size()};
+    std::atomic<int> sleepers{0};
+    std::atomic<std::uint32_t> done{0};
+    bool finished = false;
+    // preemption: a running lane can be parked back in the heap (keyed by its remaining tail) when a
+    // more critical vertex is waiting; its state is kept here and restored by whoever pops it.
+    std::vector<Lane> saved(n);
+    std::vector<std::uint8_t> has_saved(n, 0);
+    std::atomic<std::uint64_t> heap_top{heap.empty() ? 0 : heap.front().first};
+    // load balancing: each worker runs at most ceil((running lanes + waiting vertices) / T) lanes, so
+    // when parallelism is low the work is spread thinly and every chain advances at near-scalar latency.
+    std::atomic<long> running{0};
+    auto quota_of = [&](long waiting) -> int {
+        long tot = running.load(std::memory_order_relaxed) + waiting;
+        long q = (tot + (long)T - 1) / (long)T;
+        return (int)std::clamp<long>(q, 1, cap);
+    };
+    const bool dyn = cfg.dyn && cfg.isa == 3;
+    std::vector<std::atomic<std::uint64_t>> pub(T); // each worker's most critical remaining tail
+    for (auto &p : pub) p.store(0, std::memory_order_relaxed);
+    std::atomic<std::int64_t> remw{(std::int64_t)total}; // unfinished work (rounds)
+    std::atomic<unsigned> wid_next{0};
+    // latency workers: run exactly one lane (scalar, ~2.7 ns/round next to a busy SMT sibling) and are
+    // handed the most critical lane by the throughput workers through a mailbox.
+    int nlw = cfg.lw;
+    if (const char *e = std::getenv("DAG_LW")) nlw = std::atoi(e);
+    nlw = std::clamp(nlw, 0, std::min(2, (int)T - 1));
+    std::atomic<std::uint64_t> lw_rem[2];
+    std::atomic<int> lw_full[2];
+    Lane lw_box[2];
+    for (int i = 0; i < 2; ++i) { lw_rem[i].store(0); lw_full[i].store(0); }
+    constexpr double STEP1 = 4.89, AGG1 = 0.0226; // judge: 12 thr, 2 scalar + 4 ymm, K = 1
+
+    auto worker = [&] {
+        const unsigned wid = wid_next.fetch_add(1, std::memory_order_relaxed);
+        const bool is_lw = wid < (unsigned)nlw;
+        const int mycap = is_lw ? 1 : cap, myscap = is_lw ? 1 : scap;
+        auto myq = [&](long waiting) { return std::min(quota_of(waiting), mycap); };
+        Lane tv[8 * 4 + 8];
+        Lane sl[NOAVX_LANES > SCALAR_LANES ? NOAVX_LANES : SCALAR_LANES]; // scalar lanes
+        Lane vl[8 * 4 + 8];                                                // vector lanes (+pad)
+        int ns = 0, nv = 0;
+        std::vector<std::uint32_t> ready;
+        std::vector<std::uint32_t> got;
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> local; // max-heap by tail
+        auto unlock_preds = [&](std::uint32_t v) {
+            for (auto e = g.in_off[v]; e < g.in_off[v + 1]; ++e) {
+                auto u = g.in_from[e];
+                if (pending[u].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    if (g.cost[u] < LIGHT) { local.push_back({tail[u], u}); std::push_heap(local.begin(), local.end()); }
+                    else ready.push_back(u);
+                }
+            }
+            if (done.fetch_add(1, std::memory_order_acq_rel) + 1 == n) {
+                std::lock_guard lk(mu);
+                finished = true;
+                cv.notify_all();
+            }
+        };
+        // callers pass vertices in decreasing priority, so the most critical ones get scalar lanes
+        auto start_lane = [&](std::uint32_t v) {
+            Lane &l = (ns < myscap) ? sl[ns++] : vl[nv++];
+            running.fetch_add(1, std::memory_order_relaxed);
+            if (has_saved[v]) { has_saved[v] = 0; l = saved[v]; return; }
+            std::uint32_t level = 0;
+            std::uint64_t x = g.seed[v] ^ ((std::uint64_t(v) + 1) * GOLDEN);
+            for (auto e = g.out_off[v]; e < g.out_off[v + 1]; ++e) {
+                auto s = g.out_to[e];
+                level = std::max(level, state.level[s] + 1);
+                x ^= state.hash[s];
+            }
+            l = Lane{x, v, level, 0, g.cost[v]};
+        };
+        auto finish = [&](Lane &l) {
+            state.level[l.v] = l.level;
+            state.hash[l.v] = l.x;
+            if (dyn) remw.fetch_sub(l.cost, std::memory_order_relaxed);
+            running.fetch_sub(1, std::memory_order_relaxed);
+            unlock_preds(l.v);
+        };
+        for (;;) {
+            if (is_lw && lw_full[wid].load(std::memory_order_acquire)) {
+                bool parked = false;
+                {
+                    std::lock_guard lk(mu);
+                    if (ns + nv > 0) { // park my current lane; the handed-over one is more critical
+                        Lane l = sl[0];
+                        ns = 0;
+                        saved[l.v] = l;
+                        has_saved[l.v] = 1;
+                        running.fetch_sub(1, std::memory_order_relaxed);
+                        heap.push_back({tail[l.v] - l.round, l.v});
+                        std::push_heap(heap.begin(), heap.end());
+                        heap_size.store(heap.size(), std::memory_order_relaxed);
+                        heap_top.store(heap.front().first, std::memory_order_relaxed);
+                        parked = true;
+                    }
+                    sl[ns++] = lw_box[wid];
+                    running.fetch_add(1, std::memory_order_relaxed);
+                    lw_full[wid].store(0, std::memory_order_relaxed);
+                }
+                if (parked) cv.notify_one();
+            }
+            const int active = ns + nv;
+            // run light vertices inline; share surplus with sleeping workers
+            while (!local.empty()) {
+                if (ns + nv > 0) {
+                    // lanes are running: never stall them with inline work.
+                    while (!local.empty()) {
+                        std::pop_heap(local.begin(), local.end());
+                        auto u = local.back().second;
+                        local.pop_back();
+                        if (ns + nv < mycap) start_lane(u);
+                        else ready.push_back(u);
+                    }
+                    break;
+                }
+                if (local.size() > 1 && sleepers.load(std::memory_order_relaxed) > 0) {
+                    std::size_t give = local.size() / 2;
+                    for (std::size_t i = 0; i < give; ++i) {
+                        std::pop_heap(local.begin(), local.end());
+                        ready.push_back(local.back().second);
+                        local.pop_back();
+                    }
+                    break;
+                }
+                std::pop_heap(local.begin(), local.end());
+                auto u = local.back().second;
+                local.pop_back();
+                evaluate_vertex(g, state, u);
+                unlock_preds(u);
+                if (!ready.empty()) break; // a heavy vertex became ready: publish/start it now
+            }
+            (void)active;
+            // refill lanes / publish ready vertices
+            if (!ready.empty() ||
+                (ns + nv < myq((long)heap_size.load(std::memory_order_relaxed)) &&
+                 heap_size.load(std::memory_order_relaxed) >
+                                      (ns + nv == 0 ? 0u : (std::size_t)sleepers.load(std::memory_order_relaxed)))) {
+                got.clear();
+                int wake = 0;
+                {
+                    std::unique_lock lk(mu);
+                    for (auto u : ready) {
+                        heap.push_back({tail[u], u});
+                        std::push_heap(heap.begin(), heap.end());
+                    }
+                    ready.clear();
+                    for (;;) {
+                        if (!local.empty()) break; // keep running own light work; just publish
+                        if (ns + nv == 0 && heap.empty()) {
+                            if (finished) return;
+                            sleepers.fetch_add(1, std::memory_order_relaxed);
+                            cv.wait(lk, [&] { return finished || !heap.empty() || (is_lw && lw_full[wid].load()); });
+                            sleepers.fetch_sub(1, std::memory_order_relaxed);
+                            if (heap.empty()) {
+                                if (is_lw && lw_full[wid].load()) break;
+                                return;
+                            }
+                        }
+                        int slp = sleepers.load(std::memory_order_relaxed);
+                        const int q = myq((long)heap.size());
+                        while (ns + nv + (int)got.size() < q && !heap.empty() &&
+                               (ns + nv + (int)got.size() == 0 || (int)heap.size() > slp)) {
+                            std::pop_heap(heap.begin(), heap.end());
+                            got.push_back(heap.back().second);
+                            heap.pop_back();
+                        }
+                        break;
+                    }
+                    heap_size.store(heap.size(), std::memory_order_relaxed);
+                    heap_top.store(heap.empty() ? 0 : heap.front().first, std::memory_order_relaxed);
+                    wake = std::min<int>(heap.size(), sleepers.load(std::memory_order_relaxed));
+                }
+                for (int i = 0; i < wake; ++i) cv.notify_one();
+                for (auto v : got) {
+                    if (g.cost[v] < LIGHT) { local.push_back({tail[v], v}); std::push_heap(local.begin(), local.end()); }
+                    else start_lane(v);
+                }
+                if (ns + nv == 0) continue;
+            } else if (ns + nv == 0) {
+                std::unique_lock lk(mu);
+                if (heap.empty()) {
+                    if (finished) return;
+                    sleepers.fetch_add(1, std::memory_order_relaxed);
+                    cv.wait(lk, [&] { return finished || !heap.empty() || (is_lw && lw_full[wid].load()); });
+                    sleepers.fetch_sub(1, std::memory_order_relaxed);
+                }
+                continue;
+            }
+            // retire finished lanes (also zero-cost ones)
+            bool any = false;
+            for (int i = ns - 1; i >= 0; --i)
+                if (sl[i].round == sl[i].cost) { Lane l = sl[i]; sl[i] = sl[--ns]; finish(l); any = true; }
+            for (int i = nv - 1; i >= 0; --i)
+                if (vl[i].round == vl[i].cost) { Lane l = vl[i]; vl[i] = vl[--nv]; finish(l); any = true; }
+            if (ns + nv == 0 && dyn) pub[wid].store(0, std::memory_order_relaxed);
+            if (ns + nv == 0 && is_lw) lw_rem[wid].store(0, std::memory_order_relaxed);
+            if (any || ns + nv == 0) continue;
+            // the most critical lanes (largest remaining tail) run in the low-latency scalar slots
+            if (nv > 0) {
+                Lane all[NOAVX_LANES + 8 * 4 + 8];
+                int k = 0;
+                for (int i = 0; i < ns; ++i) all[k++] = sl[i];
+                for (int i = 0; i < nv; ++i) all[k++] = vl[i];
+                auto rem_tail = [&](const Lane &l) { return tail[l.v] - l.round; };
+                int top = std::min(k, myscap);
+                std::partial_sort(all, all + top, all + k,
+                                  [&](const Lane &a, const Lane &b) { return rem_tail(a) > rem_tail(b); });
+                ns = top;
+                nv = k - top;
+                for (int i = 0; i < ns; ++i) sl[i] = all[i];
+                for (int i = 0; i < nv; ++i) vl[i] = all[top + i];
+            }
+            auto rem_tail2 = [&](const Lane &l) { return tail[l.v] - l.round; };
+            if (nlw > 0 && !is_lw) {
+                // hand my most critical lane to a latency worker running something clearly less critical
+                bool inv = false; int bi = -1; std::uint64_t bmax = 0;
+                for (int i = 0; i < ns; ++i) if (rem_tail2(sl[i]) > bmax) { bmax = rem_tail2(sl[i]); bi = i; inv = false; }
+                for (int i = 0; i < nv; ++i) if (rem_tail2(vl[i]) > bmax) { bmax = rem_tail2(vl[i]); bi = i; inv = true; }
+                int j = -1; std::uint64_t jr = ~0ULL;
+                for (int i = 0; i < nlw; ++i)
+                    if (!lw_full[i].load(std::memory_order_relaxed) && lw_rem[i].load(std::memory_order_relaxed) < jr) { jr = lw_rem[i].load(std::memory_order_relaxed); j = i; }
+                if (bi >= 0 && j >= 0 && bmax > jr + PREEMPT_MARGIN) {
+                    bool handed = false;
+                    {
+                        std::lock_guard lk(mu);
+                        if (!lw_full[j].load(std::memory_order_relaxed)) {
+                            lw_box[j] = inv ? vl[bi] : sl[bi];
+                            if (inv) vl[bi] = vl[--nv]; else sl[bi] = sl[--ns];
+                            running.fetch_sub(1, std::memory_order_relaxed);
+                            lw_rem[j].store(bmax, std::memory_order_relaxed); // provisional, until the LW publishes
+                            lw_full[j].store(1, std::memory_order_release);
+                            handed = true;
+                        }
+                    }
+                    if (handed) { cv.notify_all(); continue; }
+                }
+            }
+            {
+                // shed my least critical lanes when I hold clearly more than my share
+                const int q = myq((long)heap_size.load(std::memory_order_relaxed));
+                const int slp0 = sleepers.load(std::memory_order_relaxed);
+                if (ns + nv > q + 1 || (ns + nv > q && slp0 > 0)) {
+                    int wake = 0;
+                    {
+                        std::lock_guard lk(mu);
+                        const int q2 = myq((long)heap.size());
+                        while (ns + nv > q2 && ns + nv > 1) {
+                            bool inv = false; int wi = -1; std::uint64_t wmin = ~0ULL;
+                            for (int i = 0; i < ns; ++i) if (rem_tail2(sl[i]) < wmin) { wmin = rem_tail2(sl[i]); wi = i; inv = false; }
+                            for (int i = 0; i < nv; ++i) if (rem_tail2(vl[i]) < wmin) { wmin = rem_tail2(vl[i]); wi = i; inv = true; }
+                            Lane l = inv ? vl[wi] : sl[wi];
+                            if (inv) vl[wi] = vl[--nv]; else sl[wi] = sl[--ns];
+                            saved[l.v] = l;
+                            has_saved[l.v] = 1;
+                            running.fetch_sub(1, std::memory_order_relaxed);
+                            heap.push_back({wmin, l.v});
+                            std::push_heap(heap.begin(), heap.end());
+                        }
+                        heap_size.store(heap.size(), std::memory_order_relaxed);
+                        heap_top.store(heap.empty() ? 0 : heap.front().first, std::memory_order_relaxed);
+                        wake = std::min<int>(heap.size(), sleepers.load(std::memory_order_relaxed));
+                    }
+                    for (int i = 0; i < wake; ++i) cv.notify_one();
+                }
+            }
+            if (ns + nv >= myq((long)heap_size.load(std::memory_order_relaxed)) &&
+                heap_size.load(std::memory_order_relaxed) > 0) {
+                // find my least critical lane
+                bool inv = false; int wi = -1; std::uint64_t wmin = ~0ULL;
+                for (int i = 0; i < ns; ++i) if (rem_tail2(sl[i]) < wmin) { wmin = rem_tail2(sl[i]); wi = i; inv = false; }
+                for (int i = 0; i < nv; ++i) if (rem_tail2(vl[i]) < wmin) { wmin = rem_tail2(vl[i]); wi = i; inv = true; }
+                if (heap_top.load(std::memory_order_relaxed) > wmin + PREEMPT_MARGIN) {
+                    std::uint32_t u = ~0u;
+                    {
+                        std::lock_guard lk(mu);
+                        if (!heap.empty() && heap.front().first > wmin + PREEMPT_MARGIN) {
+                            Lane l = inv ? vl[wi] : sl[wi];
+                            if (inv) vl[wi] = vl[--nv]; else sl[wi] = sl[--ns];
+                            std::pop_heap(heap.begin(), heap.end());
+                            u = heap.back().second;
+                            heap.pop_back();
+                            saved[l.v] = l;
+                            has_saved[l.v] = 1;
+                            running.fetch_sub(1, std::memory_order_relaxed);
+                            heap.push_back({wmin, l.v});
+                            std::push_heap(heap.begin(), heap.end());
+                            heap_size.store(heap.size(), std::memory_order_relaxed);
+                            heap_top.store(heap.front().first, std::memory_order_relaxed);
+                        }
+                    }
+                    if (u != ~0u) { start_lane(u); continue; }
+                }
+            }
+            std::uint32_t steps = std::numeric_limits<std::uint32_t>::max();
+            for (int i = 0; i < ns; ++i) steps = std::min(steps, sl[i].cost - sl[i].round);
+            for (int i = 0; i < nv; ++i) steps = std::min(steps, vl[i].cost - vl[i].round);
+            if (ns + nv < mycap || !local.empty()) steps = std::min<std::uint32_t>(steps, CHUNK);
+            if (heap_size.load(std::memory_order_relaxed) > 0 || dyn || nlw > 0) steps = std::min<std::uint32_t>(steps, RECHECK);
+            if (is_lw) lw_rem[wid].store(ns + nv ? rem_tail2(sl[0]) : 0, std::memory_order_relaxed);
+            if (dyn && ns >= 1 && ns + nv >= 2) {
+                int bi = 0;
+                for (int i = 1; i < ns; ++i) if (rem_tail2(sl[i]) > rem_tail2(sl[bi])) bi = i;
+                std::swap(sl[0], sl[bi]);
+                const std::uint64_t mine = rem_tail2(sl[0]);
+                pub[wid].store(mine, std::memory_order_relaxed);
+                std::uint64_t gmax = heap_top.load(std::memory_order_relaxed);
+                for (unsigned i = 0; i < T; ++i) gmax = std::max(gmax, pub[i].load(std::memory_order_relaxed));
+                const double rw = (double)std::max<std::int64_t>(remw.load(std::memory_order_relaxed), 1);
+                if (mine * 100 >= gmax * CRIT_PCT && (double)gmax * STEP1 > rw * AGG1 * CRIT_RATIO) {
+                    int k = 0;
+                    for (int i = 1; i < ns; ++i) tv[k++] = sl[i];
+                    for (int i = 0; i < nv; ++i) tv[k++] = vl[i];
+                    std::uint32_t cs = std::min<std::uint32_t>(steps, (sl[0].cost - sl[0].round) / 2);
+                    if (cs > 0 && (k + 3) / 4 <= 5) {
+                        run_crit(sl, tv, (k + 3) / 4, cs);
+                        k = 0;
+                        for (int i = 1; i < ns; ++i) sl[i] = tv[k++];
+                        for (int i = 0; i < nv; ++i) vl[i] = tv[k++];
+                        continue;
+                    }
+                }
+            }
+            if (nv == 0) run_scalar_k(sl, ns, steps);
+            else if (width == 8) run_mixed8_sv(sl, ns, vl, (nv + 7) / 8, steps);
+            else if (cfg.isa == 3) run_mixedq_sv(sl, ns, vl, (nv + 3) / 4, steps);
+            else run_mixed_sv(sl, ns, vl, (nv + 3) / 4, steps);
+        }
+    };
+    std::vector<std::thread> threads;
+    for (unsigned i = 1; i < T; ++i) threads.emplace_back(worker);
+    worker();
+    for (auto &t : threads) t.join();
+}
+
+int main() { return run_reference(solve); }
